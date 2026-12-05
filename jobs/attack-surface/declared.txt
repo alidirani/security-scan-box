@@ -1,0 +1,9 @@
+# The DNS names your infrastructure code declares: the baseline found names are compared with. A
+# found name that isn't here or in accepted.txt is reported as undeclared; a name here that stops
+# resolving is reported too. Whoever resolves such a report updates this file in the same change.
+# Columns: name env. Only the job named exactly attack-surface probes prod names.
+example.com                    prod
+app.example.com                prod
+api.example.com                prod
+app-stg.example.com            staging
+api-stg.example.com            staging

@@ -1,0 +1,13 @@
+# testssl's own targets: <host>:<port> <profile> (README.md). `full` applies to staging names only;
+# any other name listed as `full` runs as `passive`. Attack-surface's extra names get `cert`.
+
+# Staging: the full run, vulnerability checks included.
+app-stg.example.com:443 full
+api-stg.example.com:443 full
+
+# Prod: the same without the intrusive checks.
+app.example.com:443 passive
+api.example.com:443 passive
+
+# Served by a vendor: certificate checks only.
+www.example.com:443 cert

@@ -1,0 +1,152 @@
+#!/bin/sh
+# upload <job> <run folder> [<state> <start> <end>]: puts one published run's summaries and its
+# meta.json into the results bucket (CONTRACT.md, "Results bucket").
+# - run-scan calls it with the run's state and times after each run of a job in the repo. That call
+#   writes the run's meta.json first.
+# - By hand, to retry a failed upload: sudo /opt/security-scans/upload <job> <run folder>. That
+#   reuses the run's meta.json.
+# Only the files that upload.list names for the job leave the box, then meta.json last. Trials and
+# runs kept root-only (secret check, cleanup) never do.
+set -u
+set -f # no pathname expansion anywhere: names come from upload.list and meta.json
+
+name=${1:-}
+dir=${2:-}
+state=${3:-}
+start=${4:-}
+end=${5:-}
+base=/opt/security-scans
+reports=/srv/security-scans/reports
+list=$base/upload.list
+# The box's write-only key, root-only, created by an admin (README, "Build the box"). No job can be
+# named _results, so no job ever gets this file as its ENV_FILE.
+env_file=/etc/security-scans/_results.env
+# AWS CLI 2.38.3, pinned by digest (CONTRACT rule 1).
+image=public.ecr.aws/aws-cli/aws-cli@sha256:efe32e825cf203652eaca3e7e94679580274e7d567c39270aaa36a5144737108
+
+die() {
+    echo "upload: $*" >&2
+    exit 1
+}
+case $# in
+    2) by_hand=1 ;;
+    5) by_hand= ;;
+    *) die "usage: upload <job> <run folder> [<state> <start> <end>]" ;;
+esac
+case $name in '' | trial-* | *[!a-z0-9-]*) die "not a job in the repo: $name" ;; esac
+[ "$(id -u)" -eq 0 ] || die "run as root (sudo)"
+RESULTS_BUCKET='' RESULTS_REGION=''
+[ -r "$base/box.conf" ] || die "no $base/box.conf"
+# shellcheck source=box.conf
+. "$base/box.conf"
+case $RESULTS_BUCKET in '' | *[!a-z0-9.-]*) die "box.conf: RESULTS_BUCKET isn't a bucket name" ;; esac
+case $RESULTS_REGION in '' | *[!a-z0-9-]*) die "box.conf: RESULTS_REGION isn't a region" ;; esac
+
+# The folder is a published run of this job: reports/<job>/<YYYY-MM-DD>[.n], a real folder that
+# every login can read. A quarantined run stays 0700, so it's refused here too.
+run=${dir#"$reports/$name/"}
+day='[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+# shellcheck disable=SC2254 # $day is a pattern on purpose
+case $run in
+    $day) ;;
+    $day.[1-9]*) # run-scan's .2, .3 …: digits only
+        case ${run#*.} in *[!0-9]*) die "not a run folder of $name: $dir" ;; esac
+        ;;
+    *) die "not a run folder of $name: $dir" ;;
+esac
+[ "$dir" = "$reports/$name/$run" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || die "not a run folder of $name: $dir"
+[ "$(stat -c %a "$dir")" = 755 ] || die "$dir is root-only: it never leaves the box"
+
+# A file leaves the box only if upload.list names it for this job, and only with a summary name:
+# ^[a-z0-9][a-z0-9-]*\.(txt|md)$. Raw reports (report.json, *.html, *.jsonl), run.log and
+# SECRET-FOUND.txt can't match.
+summary_name() {
+    case $1 in [a-z0-9]*.txt | [a-z0-9]*.md) ;; *) return 1 ;; esac
+    case ${1%.*} in *[!a-z0-9-]*) return 1 ;; esac
+}
+line=$(awk -v j="$name" '$1 == j { n++; l = $0 } END { print l; exit (n > 1) }' "$list") ||
+    die "upload.list: can't read it, or $name has more than one line"
+# shellcheck disable=SC2086 # split the line into its fields on purpose
+set -- $line
+target=-
+listed=
+if [ $# -gt 0 ]; then
+    [ $# -ge 2 ] || die "upload.list: $name has no target"
+    target=$2
+    shift 2
+    listed=" $* "
+fi
+case $target in '' | *[!a-z0-9+,-]*) die "upload.list: bad target for $name" ;; esac
+
+meta=$dir/meta.json
+if [ -z "$by_hand" ]; then
+    # Every field comes from run-scan or the repo, never from the scan's own files.
+    case $state in
+        ok | timeout | 'failed '[0-9] | 'failed '[0-9][0-9] | 'failed '[0-9][0-9][0-9]) ;;
+        *) die "a run whose state is $state isn't uploaded" ;;
+    esac
+    for t in "$start" "$end"; do
+        # shellcheck disable=SC2254 # $day is a pattern on purpose
+        case $t in ${day}T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;; *) die "bad time: $t" ;; esac
+    done
+    sha=$(cut -d' ' -f1 "$base/DEPLOYED" 2> /dev/null)
+    case $sha in '' | *[!0-9a-f]*) sha=unknown ;; esac
+    files=
+    for f in $listed; do
+        summary_name "$f" || die "upload.list: $f isn't a summary name"
+        if [ -f "$dir/$f" ] && [ ! -L "$dir/$f" ]; then files="$files${files:+,}\"$f\""; fi
+    done
+    fmt='{"schema":1,"source":"box","tool":"%s","version":"security-scan-box %.7s","target":"%s",'
+    fmt=$fmt'"commit":"%s","run":"%s/%s","start":"%s","end":"%s","result":"%s","files":[%s]}\n'
+    # shellcheck disable=SC2059 # the format is built above, from constants
+    printf "$fmt" "$name" "$sha" "$target" "$sha" "$name" "$run" "$start" "$end" "$state" "$files" \
+        > "$meta.new" && chmod 0644 "$meta.new" && mv -f "$meta.new" "$meta" || die "can't write $meta"
+fi
+[ -f "$meta" ] && [ ! -L "$meta" ] || die "no meta.json in $dir: the run predates uploads, or isn't one to upload"
+
+# What goes: meta.json's files, each still listed and still a regular file, then meta.json last, so
+# a meta.json in the bucket means its run arrived whole.
+send=
+for f in $(sed -n 's/.*"files":\[\([^]]*\)\].*/\1/p' "$meta" | tr ',"' '  '); do
+    summary_name "$f" || die "meta.json names $f, which isn't a summary name"
+    case $listed in *" $f "*) ;; *) die "meta.json names $f, which upload.list doesn't list for $name" ;; esac
+    [ -f "$dir/$f" ] && [ ! -L "$dir/$f" ] || die "$f is gone or isn't a regular file"
+    send="$send $f"
+done
+send="$send meta.json"
+# Checked only now, so a run whose upload failed for want of the key already has its meta.json,
+# and a retry by hand recovers it once the key file exists.
+[ -f "$env_file" ] || die "no $env_file: an admin creates it (README, \"Build the box\")"
+
+# Root-only staging: up/ holds the copies the container sees, out the container's output.
+stage=$(mktemp -d /tmp/security-scans-upload.XXXXXX) && mkdir "$stage/up" || die "no staging folder"
+tag=security-scans.upload=$$ # not security-scans.job: a job may be named "upload"
+cleanup() { # bounded: a Docker that stops answering must not hold run-scan (and the scan lock)
+    timeout -k 5s 10s sh -c 'docker ps -aq --filter "label=$1" | xargs -r docker rm -f' sh "$tag" > /dev/null 2>&1
+    rm -rf "$stage"
+}
+trap cleanup EXIT
+for f in $send; do
+    cp "$dir/$f" "$stage/up/$f" || die "can't stage $f"
+done
+
+# One container: read-only, no capabilities, the staged copies mounted read-only, the key only
+# through --env-file (never on a command line). No encryption headers: the bucket's default key
+# encrypts each object. Single PUTs only (s3api put-object, never `aws s3 cp`): an SSE-KMS multipart
+# upload needs kms:Decrypt, which the box's key doesn't have. Bounded to 2 minutes, so CONTRACT's
+# 5-minute slack after a run's limit still holds.
+rc=0
+# shellcheck disable=SC2086 # $send is a list of checked file names
+timeout -k 10s 110s docker run --rm --label "$tag" --read-only --tmpfs /tmp --cap-drop ALL \
+    --security-opt no-new-privileges --env-file "$env_file" \
+    -e HOME=/tmp -e "AWS_DEFAULT_REGION=$RESULTS_REGION" -e AWS_RETRY_MODE=standard -e AWS_MAX_ATTEMPTS=3 \
+    -e "BUCKET=$RESULTS_BUCKET" -e "PREFIX=box/$name/$run" -v "$stage/up:/up:ro" --entrypoint /bin/sh "$image" -c '
+        for f in "$@"; do
+            case $f in *.json) t=application/json ;; *.md) t=text/markdown ;; *) t=text/plain ;; esac
+            aws s3api put-object --bucket "$BUCKET" --key "$PREFIX/$f" --body "/up/$f" \
+                --content-type "$t" > /dev/null || exit 1
+        done' sh $send > "$stage/out" 2>&1 || rc=$?
+# The AWS CLI never prints the secret key; an access key ID is masked all the same.
+sed 's/AKIA[A-Z0-9]\{16\}/AKIA****************/g; s/ASIA[A-Z0-9]\{16\}/ASIA****************/g' "$stage/out" >&2
+[ "$rc" -eq 0 ] || die "the upload of $name/$run failed ($rc)"
+echo "uploaded $name/$run:$send"

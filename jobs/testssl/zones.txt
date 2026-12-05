@@ -1,0 +1,2 @@
+# The zones whose names testssl may test. A hosts line or attack-surface name outside them is refused.
+example.com

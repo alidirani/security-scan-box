@@ -1,0 +1,51 @@
+# scope/exclusions.txt: the ONE shared exclusion list for every scan.
+#
+# Read at runtime by every job and every `run-scan trial-<name>` (CONTRACT rule 6), and inside the
+# ZAP engine by both the context excludes and the OpenAPI filter. There is no second copy: jobs
+# build their excludes from this file, and tests/exclusions.sh enforces that.
+#
+# Format
+#   - One entry per line. Blank lines and lines starting with # are ignored.
+#   - Each entry is a path-regex fragment, matched against the request URL.
+#   - Keep to the RE2-safe subset, so ZAP (Java regex), Go tools (RE2) and grep -E read it the same
+#     way: no lookarounds, no backreferences, no possessive quantifiers. A job anchors each entry as
+#     its tool needs (ZAP matches the whole URL, so the engine wraps each as .*<entry>.*). Escape
+#     literal dots in hosts: example\.com
+#
+# Excluded for every environment and every method, reads included (safety over coverage). Write
+# routes not listed here are still dropped by the OpenAPI filter and rewritten to GET by ZAP's
+# deny-writes script. Widen only by PR.
+
+# 1. Money and accounts: payments, billing writes, wallets
+/billing/(checkout|subscribe|cancel|payment-method|refund)
+/payments/
+/wallet
+
+# 2. Paid or long-running work: anything that costs money per call (LLM calls, jobs, exports)
+/v1/generate
+/jobs/[^/]+/run
+/exports/
+
+# 3. Senders: anything that sends an email, SMS or push
+/support/tickets
+/email-change
+/invitations
+
+# 4. Breaks the scan account
+/account-deletion/
+/api-keys
+
+# 5. Admin mutations
+/admin/
+
+# 6. Signed webhooks: useless to fuzz without a valid signature
+/webhooks/
+
+# 7. Static assets: no security-header value to a passive scan, and a deep crawl of hashed chunks
+#    can trip the edge rate limit on its own.
+/_next/static/
+/assets/
+
+# Third-party hosts, as a backstop only: each job's own host list is what keeps a scan on your hosts.
+//[a-z0-9.-]*auth0\.com/
+//[a-z0-9.-]*stripe\.com/

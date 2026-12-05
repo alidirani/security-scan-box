@@ -1,0 +1,4 @@
+https://app-stg.example.com/
+https://app-stg.example.com/health
+https://api-stg.example.com/health
+https://api-stg.example.com/v1/public/stats

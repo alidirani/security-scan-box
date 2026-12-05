@@ -1,0 +1,15 @@
+# What leaves the box after each run: the results bucket (CONTRACT.md, "Results bucket").
+# One line per job in jobs/:  <job>  <target>  [<file> ...]
+# - <target> says what the job scans: prod, staging, box, or a mix joined by "+".
+# - <file>: a summary without values that the job writes into its run folder, named
+#   ^[a-z0-9][a-z0-9-]*\.(txt|md)$, so raw reports (report.json, *.html, *.jsonl), run.log and
+#   SECRET-FOUND.txt can never be listed. A file listed here is part of the job's interface: its
+#   jobs/<name>/README.md describes it.
+# - A job with no files uploads only its meta.json (state, times, commit).
+# tests/upload.sh checks every job has exactly one line and every name follows these rules.
+attack-surface          prod+staging  run-info.txt changes.txt unexpected.txt summary.txt
+attack-surface-nonprod  staging       run-info.txt changes.txt unexpected.txt summary.txt
+selfcheck               box
+testssl                 prod+staging  findings.txt changes.txt summary.txt
+zap-prod                prod          request-counts.txt findings.txt changes.txt
+zap-staging             staging       request-counts.txt findings.txt changes.txt

@@ -1,0 +1,161 @@
+#!/bin/sh
+# run-scan <name> <limit>: runs jobs/<name>.sh once, the way cron does, or a trial (trial-<name>).
+# Format and rules: CONTRACT.md. One scan at a time, never through a VPN, stopped at <limit> (e.g.
+# 6h). Each run gets a folder under reports/<name>/ and a line in reports/runs.log; a report holding
+# a secret is quarantined. A published run of a job in the repo then goes to the results bucket
+# (upload, upload.list).
+set -u
+
+name=${1:-}
+limit=${2:-}
+base=/opt/security-scans
+scope=$base/scope # the one shared exclusion list; jobs mount it read-only (rule 6)
+reports=/srv/security-scans/reports
+running=/srv/security-scans/running
+upload_log=/srv/security-scans/upload.log # upload's masked output, root-only: why an upload failed
+job=$base/jobs/$name.sh
+job_dir=$base/jobs/$name
+env_file=/etc/security-scans/$name.env
+
+case $name in '' | *[!a-z0-9-]*) echo "usage: run-scan <name> <limit>" >&2; exit 2 ;; esac
+case $name in
+    # A trial tries out a job before its PR, from outside the repo copy. It gets every guard
+    # below, but no credentials.
+    trial-*)
+        job=/srv/security-scans/trials/${name#trial-}.sh
+        job_dir=/srv/security-scans/trials/${name#trial-}
+        env_file=/dev/null
+        ;;
+esac
+[ -n "$limit" ] || { echo "usage: run-scan <name> <limit>" >&2; exit 2; }
+[ -x "$job" ] || { echo "no such job: $job" >&2; exit 2; }
+[ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)" >&2; exit 2; }
+[ -r "$base/box.conf" ] || { echo "no $base/box.conf: deploy first" >&2; exit 2; }
+OWN_IP_URL='' TRACE_URL='' KEY_PATTERN=''
+# shellcheck source=box.conf
+. "$base/box.conf"
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+log() { printf '%s %s %s %sm %s\n' "$start" "$name" "$1" "$2" "$3" >> "$reports/runs.log"; }
+
+start=$(now)
+
+# One scan at a time: wait for the running one, for up to 12 h.
+exec 9> /run/lock/security-scans.lock
+flock -w 43200 9 || { log skipped 0 -; exit 1; }
+start=$(now)
+
+# Scans leave from this box's own IPv4, never through a VPN: the VPN's and the office's IPs are
+# usually trusted by the WAF, and a scan from them tests nothing. A split-tunnel VPN routes only some
+# domains, so check both the interfaces and the IP that Cloudflare sees on a scanned host.
+# "refused egress" means the route is wrong; "refused egress-unverified" means it couldn't be checked.
+links=$(ip -o link show) && [ -n "$links" ] || { log 'refused egress-unverified' 0 -; exit 1; }
+if printf '%s\n' "$links" | grep -qE '^[0-9]+: (wt|wg|tun|tailscale)[^:]*:'; then
+    log 'refused egress' 0 -
+    exit 1
+fi
+own='' seen=''
+for try in 1 2 3; do
+    own=$(curl -4fsS --max-time 5 "$OWN_IP_URL" 2> /dev/null)
+    seen=$(curl -4fsS --max-time 10 "$TRACE_URL" 2> /dev/null | sed -n 's/^ip=//p')
+    [ -z "$own" ] || [ -z "$seen" ] || break
+    [ "$try" -eq 3 ] || sleep 10
+done
+if [ -z "$own" ] || [ -z "$seen" ]; then
+    log 'refused egress-unverified' 0 -
+    exit 1
+fi
+if [ "$seen" != "$own" ]; then
+    log 'refused egress' 0 -
+    exit 1
+fi
+
+# One folder per run: <date>, then <date>.2, <date>.3 … While the scan runs, its folder sits under
+# running/, which only root can reach; it moves to reports/ after the secret check.
+day=$(date -u +%F)
+out=$reports/$name/$day
+n=1
+while [ -e "$out" ]; do
+    n=$((n + 1))
+    out=$reports/$name/$day.$n
+done
+mkdir -p "$reports/$name"
+mkdir -p "$running" && chmod 0700 "$running" || exit 1
+live=$(mktemp -d "$running/$name.XXXXXX") || exit 1
+chmod 0777 "$live" # scanner containers may run as any uid
+
+t0=$(date +%s)
+(cd "$base" && JOB=$name OUT=$live JOB_DIR=$job_dir ENV_FILE=$env_file SCOPE=$scope SCAN_IP=$own \
+    SCAN_UA="security-scans ($name)" timeout -k 2m "$limit" "$job") > "$live/run.log" 2>&1
+rc=$?
+case $rc in
+    0) state=ok ;;
+    124 | 137) state=timeout ;;
+    *) state="failed $rc" ;;
+esac
+
+# Remove any container the job left behind. If that fails, a scanner may still be running.
+if ! ids=$(docker ps -aq --filter "label=security-scans.job=$name") ||
+    { [ -n "$ids" ] && ! docker rm -f $ids > /dev/null 2>&1; }; then
+    state='failed cleanup'
+fi
+
+# Secret check, inside the run folder: the job's own values (8+ characters), JWTs and key shapes.
+# grep exits 1 when nothing matches; any other status counts as a hit, so a check that fails
+# quarantines the run instead of publishing it.
+cd "$live" || exit 1
+hits=
+found() { # found <kind> <grep options and pattern>
+    kind=$1
+    shift
+    f=$(grep -rl "$@" .)
+    [ $? -eq 1 ] || hits="$hits
+$kind: ${f:-grep failed}"
+}
+if [ -r "$env_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        v=${line#*=}
+        case $line in '' | '#'* | "$v") continue ;; esac
+        [ "${#v}" -ge 8 ] || continue
+        found 'env value' -F -- "$v"
+    done < "$env_file"
+fi
+found jwt -E 'eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}'
+found 'vendor key' -E '(AKIA|ASIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|xox[abposr]-[A-Za-z0-9-]{10,}|[rs]k_live_[A-Za-z0-9]{20,}'
+[ -z "$KEY_PATTERN" ] || found 'api key' -E "$KEY_PATTERN"
+
+# A job that finds its own runtime token leaves SECRET-FOUND.txt (names, never values).
+chown -R root:root "$live"
+if [ -n "$hits" ] || [ -e SECRET-FOUND.txt ]; then
+    state='failed secret-in-report'
+    [ -z "$hits" ] || printf 'run-scan found secret-shaped values in these files, or could not check (values not shown):%s\n' "$hits" >> SECRET-FOUND.txt
+    chmod -R go-rwx "$live"
+elif [ "$state" = 'failed cleanup' ]; then
+    chmod -R go-rwx "$live" # a scanner may still be writing here, after the check
+else
+    chmod 0755 "$live"
+    chmod -R a+rX,go-w "$live"
+fi
+
+# Publish: move the checked folder to reports/. A quarantined one, or one whose cleanup failed,
+# stays root-only. If the move fails, the run stays in running/; say so unless a worse state does.
+end=$(now)
+if ! mv -T "$live" "$out"; then
+    out=$live
+    case $state in 'failed secret-in-report' | 'failed cleanup') ;; *) state='failed publish' ;; esac
+fi
+
+# Upload the published run's summaries and its meta.json to the results bucket (CONTRACT.md,
+# "Results bucket"). Trials and runs kept root-only never leave the box. A failed upload turns an
+# ok run into "failed upload"; any other state stays, as the worse one.
+case $name:$state in
+    trial-*) ;;
+    *:ok | *:timeout | *:'failed '[0-9]*)
+        [ -e "$upload_log" ] || install -m 0600 /dev/null "$upload_log"
+        printf '%s %s %s\n' "$(now)" "$name" "$out" >> "$upload_log"
+        "$base/upload" "$name" "$out" "$state" "$start" "$end" >> "$upload_log" 2>&1 ||
+            { [ "$state" != ok ] || state='failed upload'; }
+        ;;
+esac
+log "$state" $((($(date +%s) - t0 + 59) / 60)) "$out"
+[ "$state" = ok ]

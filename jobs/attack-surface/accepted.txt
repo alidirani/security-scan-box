@@ -1,0 +1,11 @@
+# Known exposures. A fact whose key is listed here stays out of unexpected.txt. Change it only by
+# PR, with a reason, a reference and a date on the line. Keys are a summary.txt fact's first three
+# fields (port <label> <port>/<proto>), or "name <fqdn>" for a name your infrastructure code
+# doesn't declare. UDP ports are never probed (TCP only); they're listed so the cloud inventory
+# check can tell a known internet-open rule from a new one.
+port alb/public 443/tcp        # the product, open by design, 2026-12-01
+port alb/public 80/tcp         # listener redirects to 443 only, 2026-12-01
+port vm/vpn 80/tcp             # the VPN's Let's Encrypt HTTP-01 challenge, 2026-12-01
+port vm/vpn 443/tcp            # the VPN's management UI and API, 2026-12-01
+port vm/vpn 51820/udp          # WireGuard, 2026-12-01
+name www.example.com           # marketing site on a website builder, 2026-12-01

@@ -1,0 +1,55 @@
+#!/bin/sh
+# deploy [host]: copies the committed files of origin/main to /opt/security-scans on the box and
+# records what was deployed. [host] is an ssh alias whose user has sudo on the box (default
+# scan-box). Run it from a checkout whose HEAD is origin/main, fetched just before: deploy itself
+# never fetches, so the machine that deploys needs no more GitHub access than a fetch.
+set -eu
+
+host=${1:-scan-box}
+cd "$(dirname "$0")"
+sha=$(git rev-parse HEAD)
+[ "$sha" = "$(git rev-parse origin/main)" ] || { echo "HEAD isn't origin/main: deploy only what's merged" >&2; exit 1; }
+
+# Never roll the box back: a clone that wasn't fetched since the last deploy stops here (a revert is
+# a new commit on main, so it still deploys). A new box has no DEPLOYED yet. A failed read stops
+# the deploy too, and the locked step below checks that DEPLOYED hasn't changed since this read.
+marker=$(ssh "$host" 'f=/opt/security-scans/DEPLOYED; if [ -e "$f" ]; then cat "$f"; else echo new-box; fi') ||
+    { echo "can't read DEPLOYED on the box: deploy again once it's reachable" >&2; exit 1; }
+deployed=$(printf '%s\n' "$marker" | cut -d' ' -f1)
+case $deployed in
+    new-box) ;;
+    '' | *[!0-9a-f]*) echo "DEPLOYED on the box doesn't name a commit: check the box" >&2; exit 1 ;;
+    *) git merge-base --is-ancestor "$deployed" "$sha" 2> /dev/null ||
+        { echo "HEAD is older than the deployed $deployed: fetch first" >&2; exit 1; } ;;
+esac
+
+# Only the committed files: no local edits, no ignored or untracked files.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+git archive "$sha" | tar -x -C "$tmp"
+# Copy to a staging folder on the box first. Then, under one hold of the scan lock, swap the files
+# in and finish: run-scan holds that lock while a scan runs, so a deploy never changes files under
+# a running scan, and no scan starts on a half-finished deploy.
+new=/opt/security-scans.$sha
+rsync -rlpt --delete --rsync-path='sudo rsync' "$tmp/" "$host:$new/"
+rc=0
+ssh "$host" sudo flock -n -E 75 /run/lock/security-scans.lock sh -s "$sha" "$new" "$deployed" << 'REMOTE' || rc=$?
+set -eu
+# DEPLOYED must still be what the check above read; otherwise another deploy landed in between.
+now=new-box
+[ ! -e /opt/security-scans/DEPLOYED ] || now=$(cut -d' ' -f1 /opt/security-scans/DEPLOYED)
+[ "$now" = "$3" ] || { rm -rf "$2"; exit 76; }
+rsync -rlpt --delete --exclude=DEPLOYED --exclude=.manifest "$2/" /opt/security-scans/
+rm -rf "$2"
+cd /opt/security-scans
+# The copy gave the folder mktemp's 0700, so reset the modes: readable by every login, root-owned.
+chown -R root:root .
+chmod -R a+rX,go-w .
+printf '%s %s\n' "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > DEPLOYED
+find . -type f ! -name .manifest -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > .manifest
+install -m 0644 cron /etc/cron.d/security-scans
+echo "deployed $1"
+REMOTE
+[ "$rc" -ne 75 ] || { echo "can't deploy now: a scan is running; deploy again when it's done" >&2; exit 1; }
+[ "$rc" -ne 76 ] || { echo "another deploy landed while this one ran: deploy again" >&2; exit 1; }
+exit "$rc"

@@ -1,0 +1,15 @@
+# Schedules for the scanning box, installed as /etc/cron.d/security-scans. Times are UTC.
+# No scan may run 21:00-22:15 UTC: updates install then, and the box reboots at 22:00 when one needs it.
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+
+# m  h  dom mon dow user command
+0    1  *   *   0   root /opt/security-scans/run-scan zap-prod 60m
+0    3  *   *   0   root /opt/security-scans/run-scan attack-surface 1h
+40   4  *   *   *   root find /srv/security-scans/reports -mindepth 2 -maxdepth 2 -type d -mtime +183 -exec rm -rf {} +
+0    5  *   *   *   root /opt/security-scans/run-scan selfcheck 10m
+0    6  *   *   0   root /opt/security-scans/run-scan testssl 2h
+# The authenticated active scan of staging. Each ZAP job's RUN_LIMIT_MINUTES must equal the <limit>
+# here, and start+limit+5m must clear 21:00-22:15Z: tests/cron.sh checks both.
+30   8  *   *   0   root /opt/security-scans/run-scan zap-staging 240m

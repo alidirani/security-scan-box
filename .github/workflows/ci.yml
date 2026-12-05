@@ -1,0 +1,122 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TERRAFORM_VERSION: 1.12.2
+  TFLINT_VERSION: v0.66.0
+  TRIVY_VERSION: v0.77.0
+
+jobs:
+  tests:
+    name: box tests (mocked docker, ssh, AWS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # jq, python3, rsync, flock and node come with the runner image.
+      - name: Run every suite
+        run: |
+          failed=
+          for t in tests/*.sh; do
+            echo "::group::$t"
+            sh "$t" || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
+
+  lint:
+    name: shellcheck, actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck 0.11.0
+        uses: docker://koalaman/shellcheck@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+        with:
+          args: -S warning run-scan upload deploy setup.sh jobs/selfcheck.sh jobs/attack-surface.sh jobs/attack-surface-nonprod.sh jobs/testssl.sh jobs/zap-prod.sh jobs/zap-staging.sh jobs/attack-surface/lib.sh lib/zap/launch.sh lib/zap/run-inner.sh tests/attack-surface.sh tests/cron.sh tests/deploy.sh tests/exclusions.sh tests/run-scan.sh tests/testssl.sh tests/upload.sh tests/zap-findings.sh tests/zap-plan.sh tests/zap-tally.sh
+
+      - name: Every shell script is linted
+        run: |
+          listed=$(sed -n 's/^ *args: -S warning //p' .github/workflows/ci.yml | tr ' ' '\n' | sort)
+          actual=$(git ls-files run-scan upload deploy '*.sh' | sort)
+          [ "$listed" = "$actual" ] || { echo "::error::shellcheck's file list is out of date"; diff <(echo "$listed") <(echo "$actual"); exit 1; }
+        shell: bash
+
+      - name: actionlint 1.7.12
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          args: -color
+
+  terraform:
+    name: results bucket (fmt, validate, test, tflint)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform/results-bucket
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - run: terraform fmt -check -recursive -diff
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - name: Unit tests (mocked AWS, no account needed)
+        run: terraform test
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init
+          tflint --format compact
+
+  trivy:
+    name: trivy (Terraform config, secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Config scan (HIGH and CRITICAL fail the build)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+      - name: Secret scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: "1"

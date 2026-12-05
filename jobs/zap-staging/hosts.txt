@@ -1,0 +1,2 @@
+https://app-stg.example.com/
+https://api-stg.example.com/

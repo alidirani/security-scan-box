@@ -1,0 +1,18 @@
+# Addresses we own. The port scan touches nothing else (README.md, "Scope").
+# Check it against your cloud accounts (README.md, "Cloud inventory check"): every public interface
+# and elastic IP that accepts connections. NAT gateways only send traffic out, so they aren't here.
+#
+# Columns: label kind value env pin
+#   kind name: a DNS name (a load balancer's own name); pin dns. Its addresses are resolved at run
+#              time, so a load balancer that changes address stays in scope.
+#   kind ip:   a fixed address; pin tls:<name> (a TLS handshake for <name> must succeed on it, so a
+#              recycled IP that is now someone else's fails), retained-ip (your provider keeps it
+#              for you), or exclude (never probed; reported if a name points at it).
+#
+# The examples use documentation addresses and names that don't resolve, so nothing here is
+# probed until you replace them.
+alb/public      name  public-alb-0123456789.eu-west-1.elb.example.com    prod     dns
+alb/staging     name  staging-alb-0123456789.eu-west-1.elb.example.com   staging  dns
+db/staging      name  staging-db.cluster-abc.eu-west-1.rds.example.com   staging  dns
+vm/vpn          ip    203.0.113.10                                       prod     tls:vpn.example.com
+vm/legacy-vpn   ip    203.0.113.20                                       prod     exclude

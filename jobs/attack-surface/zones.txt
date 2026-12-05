@@ -1,0 +1,2 @@
+# DNS zones whose names the attack-surface job lists. Replace with your own.
+example.com
